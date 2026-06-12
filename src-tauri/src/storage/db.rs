@@ -61,4 +61,26 @@ impl Database {
         
         Ok(entry)
     }
+    
+    pub async fn insert_request_log(&self, log: &RequestLog) -> Result<i64> {
+        let row = sqlx::query(
+            "INSERT INTO request_log 
+            (timestamp, provider, model, prompt_tokens, completion_tokens, cache_hit, cost, cost_saved)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id"
+        )
+        .bind(log.timestamp)
+        .bind(&log.provider)
+        .bind(&log.model)
+        .bind(log.prompt_tokens)
+        .bind(log.completion_tokens)
+        .bind(log.cache_hit)
+        .bind(log.cost)
+        .bind(log.cost_saved)
+        .fetch_one(&self.pool)
+        .await?;
+        
+        let id: i64 = row.get(0);
+        Ok(id)
+    }
 }

@@ -1,7 +1,7 @@
 use sha2::{Sha256, Digest};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use crate::storage::{Database, CacheEntry};
+use crate::storage::{CacheEntry, Database, RequestLog};
 use anyhow::Result;
 
 pub struct CacheManager {
@@ -84,6 +84,11 @@ impl CacheManager {
         }
         
         tracing::info!("Cache PUT: {}", &prompt[..50.min(prompt.len())]);
+        Ok(())
+    }
+
+    pub async fn log_request(&self, log: &RequestLog) -> Result<()> {
+        self.db.insert_request_log(log).await?;
         Ok(())
     }
 }
