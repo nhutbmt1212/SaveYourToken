@@ -1,8 +1,10 @@
 mod proxy;
 mod storage;
+mod optimizer;
 
 use proxy::ProxyServer;
 use storage::Database;
+use optimizer::CacheManager;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -28,10 +30,13 @@ pub fn run() {
             }
         }
         match Database::new(db_path.clone()).await {
-            Ok(_db) => {
+            Ok(db) => {
                 tracing::info!("Database initialized successfully at {}", db_path.display());
                 
-                let proxy = ProxyServer::new(8888);
+                let db_arc = std::sync::Arc::new(db);
+                let cache_manager = std::sync::Arc::new(CacheManager::new(db_arc));
+                
+                let proxy = ProxyServer::new(8888, cache_manager);
                 if let Err(e) = proxy.start().await {
                     tracing::error!("Proxy error: {}", e);
                 }
