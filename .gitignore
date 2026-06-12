@@ -32,3 +32,8 @@ lerna-debug.log*
 *.sln
 *.sw?
 Thumbs.db
+
+# Dev toolchain and test files
+w64devkit/
+test.c
+write_design.py
