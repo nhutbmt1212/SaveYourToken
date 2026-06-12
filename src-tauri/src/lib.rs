@@ -1,6 +1,8 @@
 mod proxy;
+mod storage;
 
 use proxy::ProxyServer;
+use storage::Database;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -12,10 +14,31 @@ fn greet(name: &str) -> String {
 pub fn run() {
     tracing_subscriber::fmt::init();
 
-    let proxy = ProxyServer::new(8888);
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = proxy.start().await {
-            tracing::error!("Proxy error: {}", e);
+        // Initialize database in local AppData
+        let app_data = dirs::data_dir()
+            .unwrap()
+            .join("SaveYourToken");
+        std::fs::create_dir_all(&app_data).unwrap();
+        
+        let db_path = app_data.join("cache.db");
+        if !db_path.exists() {
+            if let Err(e) = std::fs::File::create(&db_path) {
+                tracing::error!("Failed to pre-create SQLite file: {}", e);
+            }
+        }
+        match Database::new(db_path.clone()).await {
+            Ok(_db) => {
+                tracing::info!("Database initialized successfully at {}", db_path.display());
+                
+                let proxy = ProxyServer::new(8888);
+                if let Err(e) = proxy.start().await {
+                    tracing::error!("Proxy error: {}", e);
+                }
+            }
+            Err(e) => {
+                tracing::error!("Failed to initialize database: {}", e);
+            }
         }
     });
 
