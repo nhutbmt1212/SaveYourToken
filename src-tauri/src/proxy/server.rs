@@ -49,6 +49,11 @@ fn now_unix_seconds() -> i64 {
 }
 
 async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<Response<Body>, Infallible> {
+    // Handle CONNECT requests first (for HTTPS tunneling)
+    if req.method() == hyper::Method::CONNECT {
+        return super::tunnel::handle_connect(req).await;
+    }
+    
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let host_header = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
@@ -77,10 +82,7 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
     };
     
     let client = reqwest::Client::new();
-    
-    if req.method() == hyper::Method::CONNECT {
-        return super::tunnel::handle_connect(req).await;
-    }
+
     
     if req.method() == hyper::Method::POST {
         let (parts, body) = req.into_parts();
