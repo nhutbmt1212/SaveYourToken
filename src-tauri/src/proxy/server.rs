@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use crate::optimizer::CacheManager;
 use crate::storage::RequestLog;
-use crate::providers::{ProviderAdapter, GoogleAdapter};
+use crate::providers::{ProviderAdapter, GoogleAdapter, OpenAiAdapter, AnthropicAdapter};
 use std::sync::Arc;
 
 pub struct ProxyServer {
@@ -53,23 +53,27 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
     let query = req.uri().query().unwrap_or("").to_string();
     let host_header = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
     
-    // Determine if this is a Google Gemini API request
-    let is_google = path.contains("/v1beta/") || path.contains("/v1/models") || host_header.contains("googleapis.com");
+    // Determine provider type and select adapter
+    let (provider_name, target_base_url, adapter): (&str, &str, Box<dyn ProviderAdapter>) = 
+        if path.contains("/v1beta/") || path.contains("/v1/models") || host_header.contains("googleapis.com") {
+            ("google", "https://generativelanguage.googleapis.com", Box::new(GoogleAdapter))
+        } else if path.contains("/v1/chat/completions") || host_header.contains("openai.com") {
+            ("openai", "https://api.openai.com", Box::new(OpenAiAdapter))
+        } else if path.contains("/v1/messages") || host_header.contains("anthropic.com") {
+            ("anthropic", "https://api.anthropic.com", Box::new(AnthropicAdapter))
+        } else {
+            tracing::warn!("Unknown provider for path: {}, host: {}", path, host_header);
+            return Ok(Response::builder()
+                .status(400)
+                .body(Body::from("Unsupported proxy target. Supported: Google Gemini, OpenAI, Anthropic Claude."))
+                .unwrap());
+        };
     
-    if !is_google {
-        // Unknown provider, return error for now
-        tracing::warn!("Unknown provider for path: {}, host: {}", path, host_header);
-        return Ok(Response::builder()
-            .status(400)
-            .body(Body::from("Unsupported proxy target. Only Google Gemini API is currently supported."))
-            .unwrap());
-    }
-    
-    // Build target URL for Google
+    // Build target URL
     let target_url = if query.is_empty() {
-        format!("https://generativelanguage.googleapis.com{}", path)
+        format!("{}{}", target_base_url, path)
     } else {
-        format!("https://generativelanguage.googleapis.com{}?{}", path, query)
+        format!("{}{}?{}", target_base_url, path, query)
     };
     
     let client = reqwest::Client::new();
@@ -87,8 +91,6 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
                     .unwrap());
             }
         };
-        
-        let adapter = GoogleAdapter;
         
         // Parse request to extract prompt and model
         let (prompt, model) = match adapter.parse_request(&path, &body_bytes) {
@@ -109,7 +111,7 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
                 let log = RequestLog {
                     id: 0,
                     timestamp: now_unix_seconds(),
-                    provider: "google".to_string(),
+                    provider: provider_name.to_string(),
                     model: model.clone(),
                     prompt_tokens: 0,
                     completion_tokens: 0,
@@ -167,7 +169,7 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
                                         let log = RequestLog {
                                             id: 0,
                                             timestamp: now_unix_seconds(),
-                                            provider: "google".to_string(),
+                                            provider: provider_name.to_string(),
                                             model: model.clone(),
                                             prompt_tokens: usage.prompt_tokens,
                                             completion_tokens: usage.completion_tokens,
@@ -182,7 +184,7 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
                                         
                                         // Store in cache
                                         let tokens_saved = usage.prompt_tokens + usage.completion_tokens;
-                                        if let Err(e) = cache.put(&prompt, resp_str, &model, "google", tokens_saved).await {
+                                        if let Err(e) = cache.put(&prompt, resp_str, &model, provider_name, tokens_saved).await {
                                             tracing::error!("Failed to cache response: {}", e);
                                         }
                                     }
