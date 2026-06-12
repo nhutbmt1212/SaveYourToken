@@ -30,8 +30,67 @@ impl ProxyServer {
 }
 
 async fn handle_request(req: Request<Body>) -> Result<Response<Body>, Infallible> {
-    tracing::info!("Request: {} {}", req.method(), req.uri());
+    let uri = req.uri().clone();
+    let method = req.method().clone();
+    let uri_str = uri.to_string();
     
-    // For now, just return 200 OK
-    Ok(Response::new(Body::from("Proxy working")))
+    tracing::info!("Forwarding {} {}", method, uri_str);
+    
+    let client = reqwest::Client::new();
+    
+    // Build forwarding request
+    let mut req_builder = client.request(method, &uri_str);
+    for (key, value) in req.headers() {
+        req_builder = req_builder.header(key, value);
+    }
+    
+    // Convert body
+    let hyper_body = req.into_body();
+    let body_bytes = match hyper::body::to_bytes(hyper_body).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!("Failed to read request body: {}", e);
+            return Ok(Response::builder()
+                .status(500)
+                .body(Body::from("Failed to read body"))
+                .unwrap());
+        }
+    };
+    
+    let forward_req = match req_builder.body(body_bytes).build() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("Failed to build forwarding request: {}", e);
+            return Ok(Response::builder()
+                .status(400)
+                .body(Body::from(format!("Bad request: {}", e)))
+                .unwrap());
+        }
+    };
+    
+    // Forward request
+    match client.execute(forward_req).await {
+        Ok(resp) => {
+            let status = resp.status();
+            
+            // Build response headers
+            let mut response_builder = Response::builder().status(status.as_u16());
+            for (key, value) in resp.headers() {
+                response_builder = response_builder.header(key, value);
+            }
+            
+            let body = resp.bytes().await.unwrap_or_default();
+            Ok(response_builder.body(Body::from(body)).unwrap_or_else(|e| {
+                tracing::error!("Failed to build response: {}", e);
+                Response::new(Body::from("Response build error"))
+            }))
+        }
+        Err(e) => {
+            tracing::error!("Forward error: {}", e);
+            Ok(Response::builder()
+                .status(502)
+                .body(Body::from(format!("Gateway error: {}", e)))
+                .unwrap())
+        }
+    }
 }
