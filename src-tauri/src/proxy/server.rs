@@ -78,6 +78,10 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
     
     let client = reqwest::Client::new();
     
+    if req.method() == hyper::Method::CONNECT {
+        return super::tunnel::handle_connect(req).await;
+    }
+    
     if req.method() == hyper::Method::POST {
         let (parts, body) = req.into_parts();
         
