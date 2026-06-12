@@ -2,6 +2,7 @@ mod proxy;
 mod storage;
 mod optimizer;
 mod providers;
+mod tls;
 
 use proxy::ProxyServer;
 use storage::Database;
