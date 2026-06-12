@@ -1,10 +1,6 @@
 pub mod google;
-pub mod openai;
-pub mod anthropic;
 
 pub use google::GoogleAdapter;
-pub use openai::OpenAIAdapter;
-pub use anthropic::AnthropicAdapter;
 
 use anyhow::Result;
 

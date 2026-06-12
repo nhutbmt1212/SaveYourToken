@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use anyhow::Result;
 use crate::optimizer::CacheManager;
+use crate::storage::RequestLog;
+use crate::providers::{ProviderAdapter, GoogleAdapter};
 use std::sync::Arc;
 
 pub struct ProxyServer {
@@ -33,56 +35,48 @@ impl ProxyServer {
         });
 
         let server = Server::bind(&addr).serve(make_svc);
-        
         tracing::info!("Proxy server listening on {}", addr);
-        
         server.await?;
         Ok(())
     }
 }
 
-fn extract_cache_key(body: &[u8]) -> Option<(String, String)> {
-    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
-        let model = val.get("model")?.as_str()?.to_string();
-        
-        // Try messages first (OpenAI / Anthropic standard chat completion)
-        if let Some(messages) = val.get("messages") {
-            let prompt_key = serde_json::to_string(messages).ok()?;
-            return Some((prompt_key, model));
-        }
-        
-        // Try prompt (OpenAI old completion / Anthropic old prompt)
-        if let Some(prompt) = val.get("prompt") {
-            let prompt_key = if prompt.is_string() {
-                prompt.as_str()?.to_string()
-            } else {
-                serde_json::to_string(prompt).ok()?
-            };
-            return Some((prompt_key, model));
-        }
-        
-        // Try contents (Google Gemini API)
-        if let Some(contents) = val.get("contents") {
-            let prompt_key = serde_json::to_string(contents).ok()?;
-            return Some((prompt_key, model));
-        }
-    }
-    None
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
 }
 
 async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<Response<Body>, Infallible> {
-    let uri = req.uri().clone();
-    let method = req.method().clone();
-    let uri_str = uri.to_string();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let host_header = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
     
-    tracing::info!("Proxy request: {} {}", method, uri_str);
+    // Determine if this is a Google Gemini API request
+    let is_google = path.contains("/v1beta/") || path.contains("/v1/models") || host_header.contains("googleapis.com");
+    
+    if !is_google {
+        // Unknown provider, return error for now
+        tracing::warn!("Unknown provider for path: {}, host: {}", path, host_header);
+        return Ok(Response::builder()
+            .status(400)
+            .body(Body::from("Unsupported proxy target. Only Google Gemini API is currently supported."))
+            .unwrap());
+    }
+    
+    // Build target URL for Google
+    let target_url = if query.is_empty() {
+        format!("https://generativelanguage.googleapis.com{}", path)
+    } else {
+        format!("https://generativelanguage.googleapis.com{}?{}", path, query)
+    };
     
     let client = reqwest::Client::new();
     
-    if method == hyper::Method::POST {
+    if req.method() == hyper::Method::POST {
         let (parts, body) = req.into_parts();
         
-        // Read body bytes
         let body_bytes = match hyper::body::to_bytes(body).await {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -94,130 +88,177 @@ async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<
             }
         };
         
-        // Try to extract cache key
-        if let Some((prompt, model)) = extract_cache_key(&body_bytes) {
-            match cache.get(&prompt, &model).await {
-                Ok(Some(entry)) => {
-                    tracing::info!("Cache HIT for prompt ({}...)", &prompt[..30.min(prompt.len())]);
-                    return Ok(Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(entry.response))
-                        .unwrap());
+        let adapter = GoogleAdapter;
+        
+        // Parse request to extract prompt and model
+        let (prompt, model) = match adapter.parse_request(&path, &body_bytes) {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!("Adapter parse request failed: {}. Forwarding raw request.", e);
+                // Fallback: forward raw request
+                return forward_request(parts, body_bytes, &target_url, &client).await;
+            }
+        };
+        
+        // Check cache
+        match cache.get(&prompt, &model).await {
+            Ok(Some(entry)) => {
+                tracing::info!("Cache HIT for model {} (prompt: {}...)", model, &prompt[..30.min(prompt.len())]);
+                
+                // Log cache hit
+                let log = RequestLog {
+                    id: 0,
+                    timestamp: now_unix_seconds(),
+                    provider: "google".to_string(),
+                    model: model.clone(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cache_hit: true,
+                    cost: 0.0,
+                    cost_saved: entry.cost_saved,
+                };
+                
+                if let Err(e) = cache.log_request(&log).await {
+                    tracing::error!("Failed to log cache hit: {}", e);
                 }
-                Ok(None) => {
-                    tracing::info!("Cache MISS for prompt ({}...) forwarding request", &prompt[..30.min(prompt.len())]);
-                    
-                    // Build forward request
-                    let mut req_builder = client.request(parts.method.clone(), &uri_str);
-                    for (key, value) in &parts.headers {
+                
+                return Ok(Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(entry.response))
+                    .unwrap());
+            }
+            Ok(None) => {
+                tracing::info!("Cache MISS for model {} (prompt: {}...). Forwarding request.", model, &prompt[..30.min(prompt.len())]);
+                
+                // Forward to upstream API
+                let mut req_builder = client.request(parts.method.clone(), &target_url);
+                for (key, value) in &parts.headers {
+                    if key != hyper::header::HOST {
                         req_builder = req_builder.header(key, value);
                     }
-                    
-                    let forward_req = match req_builder.body(body_bytes.clone()).build() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::error!("Failed to build forwarding request: {}", e);
-                            return Ok(Response::builder()
-                                .status(400)
-                                .body(Body::from(format!("Bad request: {}", e)))
-                                .unwrap());
-                        }
-                    };
-                    
-                    match client.execute(forward_req).await {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            let mut response_builder = Response::builder().status(status.as_u16());
-                            for (key, value) in resp.headers() {
-                                response_builder = response_builder.header(key, value);
-                            }
-                            
-                            let resp_bytes = resp.bytes().await.unwrap_or_default();
-                            
-                            if status.is_success() {
-                                if let Ok(resp_str) = std::str::from_utf8(&resp_bytes) {
-                                    let provider = if uri_str.contains("openai.com") {
-                                        "openai"
-                                    } else if uri_str.contains("anthropic.com") {
-                                        "anthropic"
-                                    } else if uri_str.contains("googleapis.com") {
-                                        "google"
-                                    } else {
-                                        "unknown"
-                                    };
-                                    
-                                    if let Err(e) = cache.put(&prompt, resp_str, &model, provider, 0).await {
-                                        tracing::error!("Failed to put in cache: {}", e);
+                }
+                
+                let forward_req = match req_builder.body(body_bytes.clone()).build() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!("Failed to build forwarding request: {}", e);
+                        return Ok(Response::builder()
+                            .status(400)
+                            .body(Body::from(format!("Bad request: {}", e)))
+                            .unwrap());
+                    }
+                };
+                
+                match client.execute(forward_req).await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let resp_bytes = resp.bytes().await.unwrap_or_default();
+                        
+                        if status.is_success() {
+                            // Parse response to extract usage stats
+                            if let Ok(resp_str) = std::str::from_utf8(&resp_bytes) {
+                                match adapter.parse_response(&resp_bytes) {
+                                    Ok((_response_text, usage)) => {
+                                        // Recalculate cost with actual model
+                                        let cost = adapter.calculate_cost(&model, usage.prompt_tokens, usage.completion_tokens);
+                                        
+                                        // Log request
+                                        let log = RequestLog {
+                                            id: 0,
+                                            timestamp: now_unix_seconds(),
+                                            provider: "google".to_string(),
+                                            model: model.clone(),
+                                            prompt_tokens: usage.prompt_tokens,
+                                            completion_tokens: usage.completion_tokens,
+                                            cache_hit: false,
+                                            cost,
+                                            cost_saved: 0.0,
+                                        };
+                                        
+                                        if let Err(e) = cache.log_request(&log).await {
+                                            tracing::error!("Failed to log request: {}", e);
+                                        }
+                                        
+                                        // Store in cache
+                                        let tokens_saved = usage.prompt_tokens + usage.completion_tokens;
+                                        if let Err(e) = cache.put(&prompt, resp_str, &model, "google", tokens_saved).await {
+                                            tracing::error!("Failed to cache response: {}", e);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to parse response for caching: {}", e);
                                     }
                                 }
                             }
-                            
-                            return Ok(response_builder.body(Body::from(resp_bytes)).unwrap_or_else(|e| {
-                                tracing::error!("Failed to build response: {}", e);
-                                Response::new(Body::from("Response build error"))
-                            }));
                         }
-                        Err(e) => {
-                            tracing::error!("Forward error: {}", e);
-                            return Ok(Response::builder()
-                                .status(502)
-                                .body(Body::from(format!("Gateway error: {}", e)))
-                                .unwrap());
-                        }
+                        
+                        let mut response_builder = Response::builder().status(status.as_u16());
+                        response_builder = response_builder.header("content-type", "application/json");
+                        
+                        return Ok(response_builder.body(Body::from(resp_bytes)).unwrap_or_else(|e| {
+                            tracing::error!("Failed to build response: {}", e);
+                            Response::new(Body::from("Response build error"))
+                        }));
+                    }
+                    Err(e) => {
+                        tracing::error!("Forward error: {}", e);
+                        return Ok(Response::builder()
+                            .status(502)
+                            .body(Body::from(format!("Gateway error: {}", e)))
+                            .unwrap());
                     }
                 }
-                Err(e) => {
-                    tracing::error!("Cache fetch error: {}", e);
-                }
-            }
-        }
-        
-        // If POST but not cacheable JSON, rebuild request and forward normally
-        let mut req_builder = client.request(parts.method.clone(), &uri_str);
-        for (key, value) in &parts.headers {
-            req_builder = req_builder.header(key, value);
-        }
-        let forward_req = req_builder.body(body_bytes).build().unwrap();
-        match client.execute(forward_req).await {
-            Ok(resp) => {
-                let status = resp.status();
-                let mut response_builder = Response::builder().status(status.as_u16());
-                for (key, value) in resp.headers() {
-                    response_builder = response_builder.header(key, value);
-                }
-                let body = resp.bytes().await.unwrap_or_default();
-                return Ok(response_builder.body(Body::from(body)).unwrap_or_else(|e| {
-                    Response::new(Body::from(format!("Response build error: {}", e)))
-                }));
             }
             Err(e) => {
-                return Ok(Response::builder().status(502).body(Body::from(format!("Gateway error: {}", e))).unwrap());
+                tracing::error!("Cache check error: {}", e);
+                // Fall through to forward request
             }
         }
     }
     
-    // Normal forwarding for non-POST
-    let mut req_builder = client.request(method, &uri_str);
-    for (key, value) in req.headers() {
-        req_builder = req_builder.header(key, value);
+    // Non-POST or fallback: forward normally
+    return Ok(Response::builder()
+        .status(400)
+        .body(Body::from("Only POST requests are supported"))
+        .unwrap());
+}
+
+async fn forward_request(
+    parts: hyper::http::request::Parts,
+    body_bytes: hyper::body::Bytes,
+    target_url: &str,
+    client: &reqwest::Client
+) -> Result<Response<Body>, Infallible> {
+    let mut req_builder = client.request(parts.method.clone(), target_url);
+    
+    for (key, value) in &parts.headers {
+        if key != hyper::header::HOST {
+            req_builder = req_builder.header(key, value);
+        }
     }
-    let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
-    let forward_req = req_builder.body(body_bytes).build().unwrap();
-    match client.execute(forward_req).await {
-        Ok(resp) => {
-            let status = resp.status();
-            let mut response_builder = Response::builder().status(status.as_u16());
-            for (key, value) in resp.headers() {
-                response_builder = response_builder.header(key, value);
+    
+    match req_builder.body(body_bytes).build() {
+        Ok(forward_req) => {
+            match client.execute(forward_req).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let mut response_builder = Response::builder().status(status.as_u16());
+                    for (key, value) in resp.headers() {
+                        response_builder = response_builder.header(key, value);
+                    }
+                    let body = resp.bytes().await.unwrap_or_default();
+                    Ok(response_builder.body(Body::from(body)).unwrap_or_else(|e| {
+                        Response::new(Body::from(format!("Response build error: {}", e)))
+                    }))
+                }
+                Err(e) => {
+                    Ok(Response::builder().status(502).body(Body::from(format!("Gateway error: {}", e))).unwrap())
+                }
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            Ok(response_builder.body(Body::from(body)).unwrap_or_else(|e| {
-                Response::new(Body::from(format!("Response build error: {}", e)))
-            }))
         }
         Err(e) => {
-            Ok(Response::builder().status(502).body(Body::from(format!("Gateway error: {}", e))).unwrap())
+            Ok(Response::builder().status(400).body(Body::from(format!("Bad request: {}", e))).unwrap())
         }
     }
 }

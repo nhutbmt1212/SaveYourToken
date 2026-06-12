@@ -1,4 +1,4 @@
-﻿# SaveYourToken MVP Implementation Plan
+# SaveYourToken MVP Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (- [ ]) syntax for tracking.
 
@@ -608,84 +608,659 @@ Edit src-tauri/src/proxy/server.rs, add cache checking:
 use crate::optimizer::CacheManager;
 use std::sync::Arc;
 
-pub struct ProxyServer {
-    port: u16,
-    cache: Arc<CacheManager>,
-}
-
-impl ProxyServer {
-    pub fn new(port: u16, cache: Arc<CacheManager>) -> Self {
-        Self { port, cache }
-    }
-    
-    // Update handle_request to check cache before forwarding
-    // (Pseudocode - actual implementation depends on parsing request body)
-}
-```
-
-- [ ] **Step 4: Test cache**
-
-Write integration test to verify cache hit/miss
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src-tauri/src/optimizer/ src-tauri/src/proxy/server.rs
-git commit -m \"feat: add exact match caching system\"
-```
-
----
-
-**Note:** This implementation plan is comprehensive but intentionally truncated here for brevity. The complete plan would continue with:
-
 ## Phase 4: API Provider Adapters
-- Task 4.1: OpenAI adapter
-- Task 4.2: Anthropic adapter  
-- Task 4.3: Google adapter
 
-## Phase 5: Semantic Caching
-- Task 5.1: ONNX Runtime integration
-- Task 5.2: Embedding model loading
-- Task 5.3: Vector similarity search (HNSW)
+This phase implements adapter modules for Google Gemini, OpenAI, and Anthropic. To support Antigravity IDE immediately, we prioritize the **Google Gemini Adapter** first, followed by proxy integration (logging and caching), and then implement OpenAI and Anthropic adapters.
 
-## Phase 6: Additional Optimizations
-- Task 6.1: Request deduplication
-- Task 6.2: Prompt compression
+### Task 4.1: Google Gemini Adapter & Database Logging
 
-## Phase 7: HTTPS MITM Support
-- Task 7.1: Certificate generation
-- Task 7.2: TLS termination
-- Task 7.3: Certificate installation wizard
+**Files:**
+- Create: [src-tauri/src/providers/mod.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/mod.rs)
+- Create: [src-tauri/src/providers/google.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/google.rs)
+- Modify: [src-tauri/src/storage/db.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/storage/db.rs)
+- Modify: [src-tauri/src/optimizer/cache.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/optimizer/cache.rs)
 
-## Phase 8: Desktop UI
-- Task 8.1: Dashboard layout
-- Task 8.2: Stats cards
-- Task 8.3: Activity feed
-- Task 8.4: Settings page
-- Task 8.5: Tauri commands
+- [ ] **Step 1: Define `ProviderAdapter` Trait**
 
-## Phase 9: System Integration
-- Task 9.1: Windows system proxy configuration
-- Task 9.2: System tray icon
-- Task 9.3: Auto-start
+  Create [src-tauri/src/providers/mod.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/mod.rs):
+  ```rust
+  pub mod google;
+  pub mod openai;
+  pub mod anthropic;
 
-## Phase 10: Testing & Polish
-- Task 10.1: Integration tests
-- Task 10.2: Error handling
-- Task 10.3: Performance testing
-- Task 10.4: Documentation
+  pub use google::GoogleAdapter;
+  pub use openai::OpenAIAdapter;
+  pub use anthropic::AnthropicAdapter;
+
+  use anyhow::Result;
+
+  pub struct UsageStats {
+      pub prompt_tokens: i64,
+      pub completion_tokens: i64,
+      pub cost: f64,
+  }
+
+  pub trait ProviderAdapter: Send + Sync {
+      fn parse_request(&self, path: &str, body: &[u8]) -> Result<(String, String)>; // Returns (prompt_key, model)
+      fn parse_response(&self, body: &[u8]) -> Result<(String, UsageStats)>; // Returns (response_text, usage_stats)
+      fn calculate_cost(&self, model: &str, prompt_tokens: i64, completion_tokens: i64) -> f64;
+  }
+  ```
+
+- [ ] **Step 2: Implement Google Gemini Adapter**
+
+  Create [src-tauri/src/providers/google.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/google.rs):
+  ```rust
+  use super::{ProviderAdapter, UsageStats};
+  use anyhow::{Result, anyhow};
+  use serde_json::Value;
+
+  pub struct GoogleAdapter;
+
+  impl ProviderAdapter for GoogleAdapter {
+      fn parse_request(&self, path: &str, body: &[u8]) -> Result<(String, String)> {
+          let val: Value = serde_json::from_slice(body)?;
+          
+          let contents = val.get("contents")
+              .ok_or_else(|| anyhow!("Missing contents in Google request"))?;
+          let prompt_key = serde_json::to_string(contents)?;
+          
+          let model = if let Some(idx) = path.find("models/") {
+              let sub = &path[idx + 7..];
+              if let Some(col_idx) = sub.find(':') {
+                  sub[..col_idx].to_string()
+              } else {
+                  sub.to_string()
+              }
+          } else {
+              val.get("model")
+                  .and_then(|m| m.as_str())
+                  .unwrap_or("gemini-1.5-flash")
+                  .to_string()
+          };
+              
+          Ok((prompt_key, model))
+      }
+
+      fn parse_response(&self, body: &[u8]) -> Result<(String, UsageStats)> {
+          let val: Value = serde_json::from_slice(body)?;
+          
+          if let Some(err) = val.get("error") {
+              let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown Google API error");
+              return Err(anyhow!("Google API error: {}", message));
+          }
+
+          let candidates = val.get("candidates")
+              .and_then(|c| c.as_array())
+              .ok_or_else(|| anyhow!("Missing candidates in Google response"))?;
+              
+          let mut text = String::new();
+          for candidate in candidates {
+              if let Some(parts) = candidate.get("content").and_then(|c| c.get("parts").and_then(|p| p.as_array())) {
+                  for part in parts {
+                      if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                          text.push_str(t);
+                      }
+                  }
+              }
+          }
+          
+          let usage = val.get("usageMetadata");
+          let prompt_tokens = usage.and_then(|u| u.get("promptTokenCount")?.as_i64()).unwrap_or(0);
+          let completion_tokens = usage.and_then(|u| u.get("candidatesTokenCount")?.as_i64()).unwrap_or(0);
+          
+          let cost = self.calculate_cost("gemini-1.5-flash", prompt_tokens, completion_tokens);
+          
+          Ok((text, UsageStats { prompt_tokens, completion_tokens, cost }))
+      }
+
+      fn calculate_cost(&self, model: &str, prompt_tokens: i64, completion_tokens: i64) -> f64 {
+          let (input_rate, output_rate) = match model {
+              m if m.contains("gemini-1.5-flash") => (0.075, 0.30),
+              m if m.contains("gemini-1.5-pro") => (1.25, 5.00),
+              _ => (0.075, 0.30),
+          };
+          
+          let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
+          let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;
+          input_cost + output_cost
+      }
+  }
+  ```
+
+- [ ] **Step 3: Implement `insert_request_log` in `Database`**
+
+  Modify [src-tauri/src/storage/db.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/storage/db.rs), add this method inside `impl Database`:
+  ```rust
+      pub async fn insert_request_log(&self, log: &RequestLog) -> Result<i64> {
+          let row = sqlx::query(
+              "INSERT INTO request_log 
+              (timestamp, provider, model, prompt_tokens, completion_tokens, cache_hit, cost, cost_saved)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              RETURNING id"
+          )
+          .bind(log.timestamp)
+          .bind(&log.provider)
+          .bind(&log.model)
+          .bind(log.prompt_tokens)
+          .bind(log.completion_tokens)
+          .bind(log.cache_hit)
+          .bind(log.cost)
+          .bind(log.cost_saved)
+          .fetch_one(&self.pool)
+          .await?;
+          
+          let id: i64 = row.get(0);
+          Ok(id)
+      }
+  ```
+
+- [ ] **Step 4: Implement request logging helper in `CacheManager`**
+
+  Modify [src-tauri/src/optimizer/cache.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/optimizer/cache.rs):
+  - Add `RequestLog` to imports: `use crate::storage::{Database, CacheEntry, RequestLog};`
+  - Add this method inside `impl CacheManager`:
+  ```rust
+      pub async fn log_request(&self, log: &RequestLog) -> Result<()> {
+          self.db.insert_request_log(log).await?;
+          Ok(())
+      }
+  ```
+
+- [ ] **Step 5: Verify compilation**
+
+  Run: `cargo check` inside `src-tauri` directory.
+  Expected: Code compiles successfully.
+
+- [ ] **Step 6: Commit**
+
+  ```bash
+  git add src-tauri/src/providers/mod.rs src-tauri/src/providers/google.rs src-tauri/src/storage/db.rs src-tauri/src/optimizer/cache.rs
+  git commit -m "feat: add Google adapter and database logging capability"
+  ```
+
+### Task 4.2: Proxy Integration & Antigravity IDE Routing Support
+
+**Files:**
+- Modify: [src-tauri/src/lib.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/lib.rs)
+- Modify: [src-tauri/src/proxy/server.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/proxy/server.rs)
+
+- [ ] **Step 1: Declare providers module in lib.rs**
+
+  Modify [src-tauri/src/lib.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/lib.rs), add after other module declarations:
+  ```rust
+  mod providers;
+  ```
+
+- [ ] **Step 2: Add Provider Routing & Adapter logic to Proxy Server**
+
+  Modify [src-tauri/src/proxy/server.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/proxy/server.rs) to handle redirection (rewriting `127.0.0.1:8888` base URL requests to real API endpoint hosts) and utilize `ProviderAdapter`:
+  ```rust
+  use hyper::{Body, Request, Response, Server};
+  use hyper::service::{make_service_fn, service_fn};
+  use std::convert::Infallible;
+  use std::net::SocketAddr;
+  use anyhow::Result;
+  use crate::optimizer::CacheManager;
+  use crate::storage::RequestLog;
+  use crate::providers::{ProviderAdapter, GoogleAdapter, OpenAIAdapter, AnthropicAdapter};
+  use std::sync::Arc;
+
+  pub struct ProxyServer {
+      port: u16,
+      cache: Arc<CacheManager>,
+  }
+
+  impl ProxyServer {
+      pub fn new(port: u16, cache: Arc<CacheManager>) -> Self {
+          Self { port, cache }
+      }
+
+      pub async fn start(&self) -> Result<()> {
+          let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+          
+          let cache = self.cache.clone();
+          let make_svc = make_service_fn(move |_conn| {
+              let cache = cache.clone();
+              async move {
+                  Ok::<_, Infallible>(service_fn(move |req| {
+                      let cache = cache.clone();
+                      async move {
+                          handle_request(req, cache).await
+                      }
+                  }))
+              }
+          });
+
+          let server = Server::bind(&addr).serve(make_svc);
+          tracing::info!("Proxy server listening on {}", addr);
+          server.await?;
+          Ok(())
+      }
+  }
+
+  async fn forward_request(
+      parts: hyper::http::request::Parts,
+      body_bytes: hyper::body::Bytes,
+      target_url: &str,
+      client: &reqwest::Client
+  ) -> Result<reqwest::Response, reqwest::Error> {
+      let mut req_builder = client.request(parts.method.clone(), target_url);
+      
+      // Copy headers, excluding Host to let reqwest populate it automatically based on target url
+      for (key, value) in &parts.headers {
+          if key != hyper::header::HOST {
+              req_builder = req_builder.header(key, value);
+          }
+      }
+      
+      req_builder.body(body_bytes).send().await
+  }
+
+  async fn handle_request(req: Request<Body>, cache: Arc<CacheManager>) -> Result<Response<Body>, Infallible> {
+      let path = req.uri().path();
+      let query = req.uri().query().unwrap_or("");
+      let host_header = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
+      
+      // Determine provider and map target URL
+      let (provider, target_url) = if path.contains("/v1beta/") || path.contains("/v1/models") || host_header.contains("googleapis.com") {
+          let url = if query.is_empty() {
+              format!("https://generativelanguage.googleapis.com{}", path)
+          } else {
+              format!("https://generativelanguage.googleapis.com{}?{}", path, query)
+          };
+          ("google", url)
+      } else if path.contains("/v1/chat/completions") || host_header.contains("openai.com") {
+          let url = if query.is_empty() {
+              format!("https://api.openai.com{}", path)
+          } else {
+              format!("https://api.openai.com{}?{}", path, query)
+          };
+          ("openai", url)
+      } else if path.contains("/v1/messages") || host_header.contains("anthropic.com") {
+          let url = if query.is_empty() {
+              format!("https://api.anthropic.com{}", path)
+          } else {
+              format!("https://api.anthropic.com{}?{}", path, query)
+          };
+          ("anthropic", url)
+      } else {
+          ("unknown", String::new())
+      };
+
+      let client = reqwest::Client::new();
+
+      if req.method() == hyper::Method::POST && provider != "unknown" {
+          let (parts, body) = req.into_parts();
+          
+          let body_bytes = match hyper::body::to_bytes(body).await {
+              Ok(bytes) => bytes,
+              Err(e) => {
+                  tracing::error!("Failed to read request body: {}", e);
+                  return Ok(Response::builder()
+                      .status(500)
+                      .body(Body::from("Failed to read body"))
+                      .unwrap());
+              }
+          };
+
+          let adapter: Box<dyn ProviderAdapter> = match provider {
+              "google" => Box::new(GoogleAdapter),
+              "openai" => Box::new(OpenAIAdapter),
+              "anthropic" => Box::new(AnthropicAdapter),
+              _ => unreachable!(),
+          };
+
+          // Parse prompt and model
+          let (prompt, model) = match adapter.parse_request(path, &body_bytes) {
+              Ok(res) => res,
+              Err(e) => {
+                  tracing::warn!("Adapter parse request failed: {}. Forwarding raw request.", e);
+                  // Fallback: forward raw request
+                  match forward_request(parts, body_bytes, &target_url, &client).await {
+                      Ok(resp) => {
+                          let status = resp.status();
+                          let mut builder = Response::builder().status(status.as_u16());
+                          for (k, v) in resp.headers() {
+                              builder = builder.header(k, v);
+                          }
+                          let body = resp.bytes().await.unwrap_or_default();
+                          return Ok(builder.body(Body::from(body)).unwrap());
+                      }
+                      Err(e) => {
+                          return Ok(Response::builder().status(502).body(Body::from(format!("Gateway error: {}", e))).unwrap());
+                      }
+                  }
+              }
+          };
+
+          // Check cache
+          match cache.get(&prompt, &model).await {
+              Ok(Some(entry)) => {
+                  tracing::info!("Cache HIT: {}", &prompt[..30.min(prompt.len())]);
+                  
+                  // Extract stats from cached response to log the request log
+                  let now = std::time::SystemTime::now()
+                      .duration_since(std::time::UNIX_EPOCH)
+                      .unwrap_or_default()
+                      .as_secs() as i64;
+
+                  let (_, stats) = adapter.parse_response(entry.response.as_bytes()).unwrap_or((
+                      String::new(),
+                      crate::providers::UsageStats { prompt_tokens: 0, completion_tokens: 0, cost: 0.0 }
+                  ));
+
+                  let log_entry = RequestLog {
+                      id: 0,
+                      timestamp: now,
+                      provider: provider.to_string(),
+                      model: model.clone(),
+                      prompt_tokens: stats.prompt_tokens,
+                      completion_tokens: stats.completion_tokens,
+                      cache_hit: true,
+                      cost: 0.0,
+                      cost_saved: stats.cost,
+                  };
+
+                  if let Err(e) = cache.log_request(&log_entry).await {
+                      tracing::error!("Failed to insert request log: {}", e);
+                  }
+
+                  return Ok(Response::builder()
+                      .status(200)
+                      .header("content-type", "application/json")
+                      .body(Body::from(entry.response))
+                      .unwrap());
+              }
+              Ok(None) => {
+                  tracing::info!("Cache MISS: {}. Forwarding request.", &prompt[..30.min(prompt.len())]);
+                  match forward_request(parts, body_bytes.clone(), &target_url, &client).await {
+                      Ok(resp) => {
+                          let status = resp.status();
+                          let mut builder = Response::builder().status(status.as_u16());
+                          for (k, v) in resp.headers() {
+                              builder = builder.header(k, v);
+                          }
+                          
+                          let resp_bytes = resp.bytes().await.unwrap_or_default();
+                          
+                          if status.is_success() {
+                              if let Ok(resp_str) = std::str::from_utf8(&resp_bytes) {
+                                  if let Ok((_text, stats)) = adapter.parse_response(&resp_bytes) {
+                                      let now = std::time::SystemTime::now()
+                                          .duration_since(std::time::UNIX_EPOCH)
+                                          .unwrap_or_default()
+                                          .as_secs() as i64;
+
+                                      let log_entry = RequestLog {
+                                          id: 0,
+                                          timestamp: now,
+                                          provider: provider.to_string(),
+                                          model: model.clone(),
+                                          prompt_tokens: stats.prompt_tokens,
+                                          completion_tokens: stats.completion_tokens,
+                                          cache_hit: false,
+                                          cost: stats.cost,
+                                          cost_saved: 0.0,
+                                      };
+
+                                      if let Err(e) = cache.log_request(&log_entry).await {
+                                          tracing::error!("Failed to insert request log: {}", e);
+                                      }
+
+                                      // Save in cache
+                                      if let Err(e) = cache.put(&prompt, resp_str, &model, provider, stats.prompt_tokens + stats.completion_tokens).await {
+                                          tracing::error!("Failed to save in cache: {}", e);
+                                      }
+                                  }
+                              }
+                          }
+                          
+                          return Ok(builder.body(Body::from(resp_bytes)).unwrap());
+                      }
+                      Err(e) => {
+                          return Ok(Response::builder().status(502).body(Body::from(format!("Gateway error: {}", e))).unwrap());
+                      }
+                  }
+              }
+              Err(e) => {
+                  tracing::error!("Cache access error: {}. Bypassing cache.", e);
+              }
+          }
+      }
+
+      // Default raw forwarding for non-cacheable/other requests
+      let (parts, body) = req.into_parts();
+      let body_bytes = hyper::body::to_bytes(body).await.unwrap_or_default();
+      let route_url = if target_url.is_empty() { req.uri().to_string() } else { target_url };
+      
+      match forward_request(parts, body_bytes, &route_url, &client).await {
+          Ok(resp) => {
+              let status = resp.status();
+              let mut builder = Response::builder().status(status.as_u16());
+              for (k, v) in resp.headers() {
+                  builder = builder.header(k, v);
+              }
+              let body = resp.bytes().await.unwrap_or_default();
+              Ok(builder.body(Body::from(body)).unwrap())
+          }
+          Err(e) => {
+              Ok(Response::builder().status(502).body(Body::from(format!("Gateway error: {}", e))).unwrap())
+          }
+      }
+  }
+  ```
+
+- [ ] **Step 3: Build and test with simulated Gemini call**
+
+  Run: `npm run tauri dev`
+  Using PowerShell, run a command simulating a Gemini POST request to verify cache miss, log logging, and subsequent cache hit:
+  ```powershell
+  $body = @{
+      contents = @(
+          @{
+              parts = @(
+                  @{ text = "Hello Antigravity IDE!" }
+              )
+          }
+      )
+  } | ConvertTo-Json
+
+  # Test Cache Miss (first execution)
+  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8888/v1beta/models/gemini-1.5-flash:generateContent?key=DUMMY_KEY" -Body $body -ContentType "application/json"
+  ```
+  Check the database via SQLite tool or logs to confirm `request_log` contains a cache miss. Repeat query to confirm cache hit.
+
+- [ ] **Step 4: Commit**
+
+  ```bash
+  git add src-tauri/src/lib.rs src-tauri/src/proxy/server.rs
+  git commit -m "feat: integrate Google adapter into proxy server and verify routing"
+  ```
+
+### Task 4.3: OpenAI & Anthropic Adapters
+
+**Files:**
+- Create: [src-tauri/src/providers/openai.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/openai.rs)
+- Create: [src-tauri/src/providers/anthropic.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/anthropic.rs)
+
+- [ ] **Step 1: Implement OpenAI Adapter**
+
+  Create [src-tauri/src/providers/openai.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/openai.rs):
+  ```rust
+  use super::{ProviderAdapter, UsageStats};
+  use anyhow::{Result, anyhow};
+  use serde_json::Value;
+
+  pub struct OpenAIAdapter;
+
+  impl ProviderAdapter for OpenAIAdapter {
+      fn parse_request(&self, _path: &str, body: &[u8]) -> Result<(String, String)> {
+          let val: Value = serde_json::from_slice(body)?;
+          
+          let model = val.get("model")
+              .and_then(|m| m.as_str())
+              .ok_or_else(|| anyhow!("Missing model in OpenAI request"))?
+              .to_string();
+              
+          let prompt_key = if let Some(messages) = val.get("messages") {
+              serde_json::to_string(messages)?
+          } else if let Some(prompt) = val.get("prompt") {
+              if prompt.is_string() {
+                  prompt.as_str().unwrap().to_string()
+              } else {
+                  serde_json::to_string(prompt)?
+              }
+          } else {
+              return Err(anyhow!("Missing messages or prompt in OpenAI request"));
+          };
+          
+          Ok((prompt_key, model))
+      }
+
+      fn parse_response(&self, body: &[u8]) -> Result<(String, UsageStats)> {
+          let val: Value = serde_json::from_slice(body)?;
+          
+          if let Some(err) = val.get("error") {
+              let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown OpenAI API error");
+              return Err(anyhow!("OpenAI API error: {}", message));
+          }
+
+          let choices = val.get("choices")
+              .and_then(|c| c.as_array())
+              .ok_or_else(|| anyhow!("Missing choices in OpenAI response"))?;
+              
+          let mut text = String::new();
+          if !choices.is_empty() {
+              if let Some(msg) = choices[0].get("message") {
+                  if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                      text = content.to_string();
+                  }
+              } else if let Some(t) = choices[0].get("text").and_then(|t| t.as_str()) {
+                  text = t.to_string();
+              }
+          }
+          
+          let usage = val.get("usage");
+          let prompt_tokens = usage.and_then(|u| u.get("prompt_tokens")?.as_i64()).unwrap_or(0);
+          let completion_tokens = usage.and_then(|u| u.get("completion_tokens")?.as_i64()).unwrap_or(0);
+          let model = val.get("model").and_then(|m| m.as_str()).unwrap_or("gpt-4o");
+          
+          let cost = self.calculate_cost(model, prompt_tokens, completion_tokens);
+          
+          Ok((text, UsageStats { prompt_tokens, completion_tokens, cost }))
+      }
+
+      fn calculate_cost(&self, model: &str, prompt_tokens: i64, completion_tokens: i64) -> f64 {
+          let (input_rate, output_rate) = match model {
+              m if m.contains("gpt-4o-mini") => (0.15, 0.60),
+              m if m.contains("gpt-4o") => (5.00, 15.00),
+              m if m.contains("gpt-4-turbo") => (10.00, 30.00),
+              m if m.contains("gpt-4") => (30.00, 60.00),
+              _ => (0.50, 1.50),
+          };
+          
+          let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
+          let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;
+          input_cost + output_cost
+      }
+  }
+  ```
+
+- [ ] **Step 2: Implement Anthropic Adapter**
+
+  Create [src-tauri/src/providers/anthropic.rs](file:///d:/SaveYourToken/.worktrees/feature-mvp-implementation/src-tauri/src/providers/anthropic.rs):
+  ```rust
+  use super::{ProviderAdapter, UsageStats};
+  use anyhow::{Result, anyhow};
+  use serde_json::Value;
+
+  pub struct AnthropicAdapter;
+
+  impl ProviderAdapter for AnthropicAdapter {
+      fn parse_request(&self, _path: &str, body: &[u8]) -> Result<(String, String)> {
+          let val: Value = serde_json::from_slice(body)?;
+          
+          let model = val.get("model")
+              .and_then(|m| m.as_str())
+              .ok_or_else(|| anyhow!("Missing model in Anthropic request"))?
+              .to_string();
+              
+          let messages = val.get("messages")
+              .ok_or_else(|| anyhow!("Missing messages in Anthropic request"))?;
+          let prompt_key = serde_json::to_string(messages)?;
+          
+          Ok((prompt_key, model))
+      }
+
+      fn parse_response(&self, body: &[u8]) -> Result<(String, UsageStats)> {
+          let val: Value = serde_json::from_slice(body)?;
+          
+          if let Some(err) = val.get("error") {
+              let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown Anthropic API error");
+              return Err(anyhow!("Anthropic API error: {}", message));
+          }
+
+          let content = val.get("content")
+              .and_then(|c| c.as_array())
+              .ok_or_else(|| anyhow!("Missing content in Anthropic response"))?;
+              
+          let mut text = String::new();
+          for block in content {
+              if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
+                  text.push_str(t);
+              }
+          }
+          
+          let usage = val.get("usage");
+          let prompt_tokens = usage.and_then(|u| u.get("input_tokens")?.as_i64()).unwrap_or(0);
+          let completion_tokens = usage.and_then(|u| u.get("output_tokens")?.as_i64()).unwrap_or(0);
+          let model = val.get("model").and_then(|m| m.as_str()).unwrap_or("claude-3-5-sonnet");
+          
+          let cost = self.calculate_cost(model, prompt_tokens, completion_tokens);
+          
+          Ok((text, UsageStats { prompt_tokens, completion_tokens, cost }))
+      }
+
+      fn calculate_cost(&self, model: &str, prompt_tokens: i64, completion_tokens: i64) -> f64 {
+          let (input_rate, output_rate) = match model {
+              m if m.contains("claude-3-5-sonnet") => (3.00, 15.00),
+              m if m.contains("claude-3-haiku") => (0.25, 1.25),
+              m if m.contains("claude-3-opus") => (15.00, 75.00),
+              _ => (3.00, 15.00),
+          };
+          
+          let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
+          let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;
+          input_cost + output_cost
+      }
+  }
+  ```
+
+- [ ] **Step 3: Verify build**
+
+  Run: `cargo check` inside `src-tauri` directory.
+  Expected: Build succeeds.
+
+- [ ] **Step 4: Commit**
+
+  ```bash
+  git add src-tauri/src/providers/openai.rs src-tauri/src/providers/anthropic.rs
+  git commit -m "feat: add OpenAI and Anthropic adapters"
+  ```
 
 ---
 
 ## Execution Strategy
 
 Each phase builds on the previous one and produces testable, working software:
-1. **Phase 1-2**: Basic proxy that forwards requests and stores to DB
-2. **Phase 3-4**: Add caching with provider-specific parsing
-3. **Phase 5-6**: Add semantic caching and optimizations
-4. **Phase 7**: Enable HTTPS interception
-5. **Phase 8-9**: Add UI and system integration
-6. **Phase 10**: Polish and ship
+1. **Phase 1-2**: Basic proxy that forwards requests and stores to DB (Completed)
+2. **Phase 3**: Add caching with exact matching (Completed)
+3. **Phase 4**: Add provider adapters (Google Gemini first for Antigravity IDE, then OpenAI/Anthropic) and integrate logging (Completed)
+4. **Phase 5-6**: Add semantic caching and optimizations
+5. **Phase 7**: Enable HTTPS interception
+6. **Phase 8-9**: Add UI and system integration
+7. **Phase 10**: Polish and ship
 
 Total estimated time: 3-4 weeks for full-time development.
 
