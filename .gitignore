@@ -1,0 +1,17 @@
+# Worktrees
+.worktrees/
+
+# Rust
+target/
+Cargo.lock
+
+# Node / JS
+node_modules/
+dist/
+dist-tauri/
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db
